@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { IconX } from "../common/Icons";
 import { formatVND } from "../../constants";
 
@@ -13,9 +13,22 @@ export default function BudgetModal({
 }) {
   const initialCatId = editingBudget?.category_id || (categories[0]?.id ?? "");
   const [categoryId, setCategoryId] = useState(initialCatId);
-  const [limit, setLimit] = useState(String(editingBudget?.limit || ""));
+  const [limit, setLimit] = useState(editingBudget?.limit ? String(editingBudget.limit) : "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setCategoryId(editingBudget?.category_id || categories[0]?.id || "");
+    setLimit(editingBudget?.limit ? String(editingBudget.limit) : "");
+    setError(null);
+  }, [isOpen, editingBudget]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (isOpen && !categoryId && !editingBudget && categories.length > 0) {
+      setCategoryId(categories[0].id);
+    }
+  }, [isOpen, categoryId, editingBudget, categories]);
 
   if (!isOpen) return null;
 
@@ -26,7 +39,8 @@ export default function BudgetModal({
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!categoryId) {
+    const resolvedCategoryId = editingBudget?.category_id || categoryId;
+    if (!resolvedCategoryId) {
       setError("Vui lòng chọn danh mục");
       return;
     }
@@ -40,7 +54,7 @@ export default function BudgetModal({
     setError(null);
     try {
       await onSave({
-        category: categoryId,
+        category: resolvedCategoryId,
         limit: numLimit,
         year,
         month,
@@ -65,6 +79,8 @@ export default function BudgetModal({
           <h2 className="text-base font-bold text-slate-900 dark:text-white my-0">
             {editingBudget?.limit > 0
               ? `Chỉnh sửa ngân sách - ${selectedCategoryName}`
+              : editingBudget
+              ? `Thiết lập ngân sách - ${selectedCategoryName}`
               : `Thiết lập ngân sách tháng ${month}/${year}`}
           </h2>
           <button
