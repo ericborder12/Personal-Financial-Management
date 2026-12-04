@@ -17,7 +17,7 @@ ALLOWED_HOSTS = [
     h
     for h in os.getenv(
         "ALLOWED_HOSTS",
-        "localhost,127.0.0.1",
+        "localhost,127.0.0.1,self-manage-financial.vercel.app",
     ).split(",")
     if h
 ]
@@ -29,7 +29,7 @@ CSRF_TRUSTED_ORIGINS = [
     o
     for o in os.getenv(
         "CSRF_TRUSTED_ORIGINS",
-        "http://localhost:5173,https://personal-financial-management-three.vercel.app",
+        "http://localhost:5173,https://self-manage-financial.vercel.app",
     ).split(",")
     if o
 ]
@@ -107,7 +107,7 @@ REST_FRAMEWORK = {
 FRONTEND_URL = (
     os.getenv("FRONTEND_URL")
     or (f"https://{os.getenv('VERCEL_URL')}" if os.getenv("VERCEL_URL") else None)
-    or ("https://personal-financial-management-three.vercel.app" if not DEBUG else "http://localhost:5173")
+    or ("https://self-manage-financial.vercel.app" if not DEBUG else "http://localhost:5173")
 ).rstrip("/")
 EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.gmail.com")
 EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "587"))
@@ -126,7 +126,7 @@ CORS_ALLOWED_ORIGINS = [
     o
     for o in os.getenv(
         "CORS_ALLOWED_ORIGINS",
-        "http://localhost:5173,https://personal-financial-management-three.vercel.app",
+        "http://localhost:5173,https://self-manage-financial.vercel.app",
     ).split(",")
     if o
 ]
