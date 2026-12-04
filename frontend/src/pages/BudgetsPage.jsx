@@ -189,15 +189,18 @@ export default function BudgetsPage() {
       )}
 
       {/* Budget Modal */}
-      <BudgetModal
-        isOpen={modalOpen}
-        onClose={() => setModalOpen(false)}
-        onSave={handleSaveBudget}
-        categories={categories}
-        editingBudget={editingBudget}
-        year={selectedYear}
-        month={selectedMonth}
-      />
+      {modalOpen && (
+        <BudgetModal
+          key={editingBudget?.category_id || "new"}
+          isOpen={modalOpen}
+          onClose={() => setModalOpen(false)}
+          onSave={handleSaveBudget}
+          categories={categories}
+          editingBudget={editingBudget}
+          year={selectedYear}
+          month={selectedMonth}
+        />
+      )}
     </div>
   );
 }
