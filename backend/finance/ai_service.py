@@ -378,7 +378,7 @@ def send_security_alert_email(user, prompt, reason):
         safe_email_header = str(user.email).replace("\r", "").replace("\n", "")
         subject = f"🚨 [CẢNH BÁO BẢO MẬT] Phát hiện truy vấn AI bất thường từ {safe_email_header}"
         user_display = getattr(user, "display_name", "") or user.email
-        frontend_url = getattr(settings, "FRONTEND_URL", "https://personal-financial-management-three.vercel.app")
+        frontend_url = getattr(settings, "FRONTEND_URL", "https://self-manage-financial.vercel.app")
         admin_link = f"{frontend_url}/admin/finance/aisecurityalert/"
         escaped_email = escape(user.email)
         escaped_reason = escape(reason)
