@@ -101,6 +101,58 @@ def test_user_send_chat_message_and_admin_reply(auth_client, user, admin_user, a
 
 
 @pytest.mark.django_db
+def test_admin_fetch_limit_only_marks_returned_user_messages_read(
+    user, admin_user, admin_client
+):
+    oldest_created_at = timezone.now() - timedelta(days=1)
+    ChatMessage.objects.bulk_create(
+        [
+            ChatMessage(
+                sender=user,
+                receiver=admin_user,
+                content=f"Message {index}",
+                created_at=oldest_created_at + timedelta(seconds=index),
+            )
+            for index in range(201)
+        ]
+    )
+
+    response = admin_client.get(f"/api/support/messages/?user_id={user.id}")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 200
+    oldest_message = ChatMessage.objects.order_by("created_at").first()
+    assert oldest_message.is_read is False
+    assert ChatMessage.objects.filter(is_read=False).count() == 1
+
+
+@pytest.mark.django_db
+def test_user_fetch_limit_only_marks_returned_admin_messages_read(
+    auth_client, user, admin_user
+):
+    oldest_created_at = timezone.now() - timedelta(days=1)
+    ChatMessage.objects.bulk_create(
+        [
+            ChatMessage(
+                sender=admin_user,
+                receiver=user,
+                content=f"Message {index}",
+                created_at=oldest_created_at + timedelta(seconds=index),
+            )
+            for index in range(201)
+        ]
+    )
+
+    response = auth_client.get("/api/support/messages/")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 200
+    oldest_message = ChatMessage.objects.order_by("created_at").first()
+    assert oldest_message.is_read is False
+    assert ChatMessage.objects.filter(is_read=False).count() == 1
+
+
+@pytest.mark.django_db
 def test_feedback_create_and_admin_resolve(auth_client, user, other, admin_client):
     # User submits feedback
     res = auth_client.post(

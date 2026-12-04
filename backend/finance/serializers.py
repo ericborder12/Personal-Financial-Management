@@ -12,6 +12,15 @@ from .models import (
 )
 
 MAX_AMOUNT = 9223372036854775807
+MAX_IMPORT_TRANSACTIONS = 5000
+MAX_IMPORT_BUDGETS = 500
+
+
+def _validate_user_category(serializer, category):
+    request = serializer.context.get("request")
+    if category and request and category.user_id != request.user.id:
+        raise serializers.ValidationError("Danh mục không hợp lệ.")
+    return category
 
 
 class StrictIntegerField(serializers.IntegerField):
@@ -131,6 +140,8 @@ class TransactionSerializer(serializers.ModelSerializer):
 
 class BudgetSerializer(serializers.ModelSerializer):
     limit = StrictIntegerField(min_value=0, max_value=MAX_AMOUNT)
+    year = StrictIntegerField(min_value=1900, max_value=9999)
+    month = StrictIntegerField(min_value=1, max_value=12)
     category_id = serializers.UUIDField(source="category.id", read_only=True)
     category_name = serializers.CharField(source="category.name", read_only=True)
     category_icon = serializers.CharField(source="category.icon", read_only=True)
@@ -153,6 +164,8 @@ class BudgetSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at"]
 
+    def validate_category(self, value):
+        return _validate_user_category(self, value)
 
 
 class ProfileSerializer(serializers.ModelSerializer):
@@ -171,6 +184,9 @@ class ImportTransactionSerializer(serializers.ModelSerializer):
         model = Transaction
         fields = ["type", "amount", "category", "date", "note"]
 
+    def validate_category(self, value):
+        return _validate_user_category(self, value)
+
 
 class ImportBudgetSerializer(serializers.ModelSerializer):
     limit = StrictIntegerField(min_value=0, max_value=MAX_AMOUNT)
@@ -178,6 +194,9 @@ class ImportBudgetSerializer(serializers.ModelSerializer):
     class Meta:
         model = Budget
         fields = ["category", "limit", "fixed"]
+
+    def validate_category(self, value):
+        return _validate_user_category(self, value)
 
 
 class ImportSerializer(serializers.Serializer):
@@ -187,6 +206,13 @@ class ImportSerializer(serializers.Serializer):
         min_value=0, max_value=MAX_AMOUNT, required=False
     )
 
+    def validate_transactions(self, value):
+        if len(value) > MAX_IMPORT_TRANSACTIONS:
+            raise serializers.ValidationError(
+                f"Tối đa {MAX_IMPORT_TRANSACTIONS} giao dịch mỗi lần nhập."
+            )
+        return value
+
     def validate(self, attrs):
         attrs.setdefault("transactions", [])
         attrs.setdefault("budgets", [])
@@ -194,6 +220,10 @@ class ImportSerializer(serializers.Serializer):
         return attrs
 
     def validate_budgets(self, value):
+        if len(value) > MAX_IMPORT_BUDGETS:
+            raise serializers.ValidationError(
+                f"Tối đa {MAX_IMPORT_BUDGETS} ngân sách mỗi lần nhập."
+            )
         categories = [item["category"] for item in value]
         if len(categories) != len(set(categories)):
             raise serializers.ValidationError("Danh mục bị trùng.")

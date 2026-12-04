@@ -35,6 +35,11 @@ class User(AbstractUser):
     email = models.EmailField(unique=True)
     display_name = models.CharField(max_length=100, blank=True)
     last_seen = models.DateTimeField(null=True, blank=True)
+    is_admin_locked = models.BooleanField(
+        default=False,
+        verbose_name="Tài khoản bị Admin khóa",
+        help_text="Google Login và xác thực email không thể tự mở khóa tài khoản này.",
+    )
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []

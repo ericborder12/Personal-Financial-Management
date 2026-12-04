@@ -1,12 +1,19 @@
 import json
+import logging
 import os
 import urllib.request
 import urllib.error
 from datetime import date
 from django.utils import timezone
+from django.utils.html import escape
 from django.db.models import Sum
 
 from .models import Account, Transaction, Budget, SavingsDeposit
+
+logger = logging.getLogger(__name__)
+
+MAX_AI_MESSAGES = 12
+MAX_AI_MESSAGE_CHARS = 2000
 
 
 class AIConfigurationError(Exception):
@@ -14,6 +21,10 @@ class AIConfigurationError(Exception):
 
 
 class AIUpstreamError(Exception):
+    pass
+
+
+class AIValidationError(Exception):
     pass
 
 
@@ -181,16 +192,18 @@ def request_cloudflare_api(account_id, api_token, model, payload):
             res_data = response.read().decode("utf-8")
             return json.loads(res_data)
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        raise AIUpstreamError(f"Cloudflare AI API Error ({e.code}): {err_body}")
+        err_body = e.read().decode("utf-8", errors="replace")
+        logger.warning("Cloudflare AI HTTP %s: %s", e.code, err_body[:500])
+        raise AIUpstreamError(f"Cloudflare AI API Error ({e.code}).")
     except Exception as e:
-        raise AIUpstreamError(f"Lỗi kết nối tới Cloudflare AI: {str(e)}")
+        logger.warning("Cloudflare AI connection error: %s", e)
+        raise AIUpstreamError("Không thể kết nối tới dịch vụ Cloudflare AI.")
 
 
 def request_gemini_api(api_key, model, system_prompt, messages):
     api_key = clean_env(api_key)
     model = clean_env(model, "gemini-flash-lite-latest")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     contents = []
     for msg in messages:
@@ -210,7 +223,10 @@ def request_gemini_api(api_key, model, system_prompt, messages):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     try:
@@ -224,10 +240,16 @@ def request_gemini_api(api_key, model, system_prompt, messages):
                     return parts[0]["text"]
             raise AIUpstreamError("Không nhận được câu trả lời từ Google Gemini.")
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        raise AIUpstreamError(f"Gemini API Error ({e.code}): {err_body}")
+        err_body = e.read().decode("utf-8", errors="replace")
+        logger.warning("Gemini API HTTP %s: %s", e.code, err_body[:500])
+        if e.code == 404:
+            raise AIUpstreamError("Gemini API Error (404): model not found.")
+        raise AIUpstreamError(f"Gemini API Error ({e.code}).")
+    except AIUpstreamError:
+        raise
     except Exception as e:
-        raise AIUpstreamError(f"Lỗi kết nối tới Gemini API: {str(e)}")
+        logger.warning("Gemini API connection error: %s", e)
+        raise AIUpstreamError("Không thể kết nối tới dịch vụ Gemini AI.")
 
 
 def request_groq_api(api_key, model, system_prompt, messages):
@@ -258,21 +280,35 @@ def request_groq_api(api_key, model, system_prompt, messages):
                 return choices[0]["message"].get("content", "")
             raise AIUpstreamError("Không nhận được câu trả lời từ Groq AI.")
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        raise AIUpstreamError(f"Groq API Error ({e.code}): {err_body}")
+        err_body = e.read().decode("utf-8", errors="replace")
+        logger.warning("Groq AI HTTP %s: %s", e.code, err_body[:500])
+        raise AIUpstreamError(f"Groq AI API Error ({e.code}).")
+    except AIUpstreamError:
+        raise
     except Exception as e:
-        raise AIUpstreamError(f"Lỗi kết nối tới Groq AI: {str(e)}")
+        logger.warning("Groq AI connection error: %s", e)
+        raise AIUpstreamError("Không thể kết nối tới dịch vụ Groq AI.")
 
 
 def _extract_valid_messages(messages):
     valid_messages = []
     for msg in messages:
-        if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and "content" in msg:
-            valid_messages.append({
-                "role": msg["role"],
-                "content": str(msg["content"]),
-            })
-    return valid_messages[-12:]
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") not in ("user", "assistant") or "content" not in msg:
+            continue
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str):
+            raise AIValidationError("Nội dung tin nhắn phải là chuỗi ký tự.")
+        if len(raw_content) > MAX_AI_MESSAGE_CHARS:
+            raise AIValidationError(
+                f"Mỗi tin nhắn tối đa {MAX_AI_MESSAGE_CHARS} ký tự."
+            )
+        valid_messages.append({
+            "role": msg["role"],
+            "content": raw_content,
+        })
+    return valid_messages[-MAX_AI_MESSAGES:]
 
 
 def _call_cloudflare_flow(messages, user, account_id, api_token):
@@ -339,10 +375,15 @@ def send_security_alert_email(user, prompt, reason):
             return
 
         now_str = timezone.now().strftime("%d/%m/%Y %H:%M:%S")
-        subject = f"🚨 [CẢNH BÁO BẢO MẬT] Phát hiện truy vấn AI bất thường từ {user.email}"
+        safe_email_header = str(user.email).replace("\r", "").replace("\n", "")
+        subject = f"🚨 [CẢNH BÁO BẢO MẬT] Phát hiện truy vấn AI bất thường từ {safe_email_header}"
         user_display = getattr(user, "display_name", "") or user.email
         frontend_url = getattr(settings, "FRONTEND_URL", "https://personal-financial-management-three.vercel.app")
         admin_link = f"{frontend_url}/admin/finance/aisecurityalert/"
+        escaped_email = escape(user.email)
+        escaped_reason = escape(reason)
+        escaped_prompt = escape(prompt)
+        escaped_admin_link = escape(admin_link)
 
         message = (
             f"Hệ thống FinanceFlow phát hiện một truy vấn có dấu hiệu thăm dò bảo mật:\n\n"
@@ -367,15 +408,15 @@ def send_security_alert_email(user, prompt, reason):
       <p>Hệ thống AI Guardrails vừa tự động ngăn chặn một truy vấn có dấu hiệu vi phạm chính sách an toàn:</p>
       
       <div style="background: #f1f5f9; border-left: 4px solid #dc2626; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
-        <p style="margin: 0 0 8px;"><strong>Tài khoản người dùng:</strong> {user.email}</p>
-        <p style="margin: 0 0 8px;"><strong>Hành vi phát hiện:</strong> {reason}</p>
+        <p style="margin: 0 0 8px;"><strong>Tài khoản người dùng:</strong> {escaped_email}</p>
+        <p style="margin: 0 0 8px;"><strong>Hành vi phát hiện:</strong> {escaped_reason}</p>
         <p style="margin: 0;"><strong>Thời gian:</strong> {now_str} UTC</p>
       </div>
 
       <div style="background: #fff1f2; border: 1px solid #fecdd3; border-radius: 8px; padding: 16px; margin: 16px 0;">
         <span style="font-size: 12px; font-weight: bold; color: #9f1239; text-transform: uppercase;">Nội dung câu lệnh vi phạm:</span>
         <p style="margin: 8px 0 0; font-size: 14px; color: #be123c; font-family: monospace; word-break: break-all;">
-          "{prompt}"
+          "{escaped_prompt}"
         </p>
       </div>
 
@@ -384,7 +425,7 @@ def send_security_alert_email(user, prompt, reason):
       </p>
 
       <div style="margin-top: 24px; text-align: center;">
-        <a href="{admin_link}" 
+        <a href="{escaped_admin_link}"
            style="display: inline-block; background: #2563eb; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 14px;">
           Xem Chi Tiết Trong Trang Quản Trị
         </a>
@@ -410,21 +451,28 @@ def send_security_alert_email(user, prompt, reason):
 
 
 def call_ai(messages, user):
-    # 0. Security Pre-screening: Detect attempts to probe API keys, system prompts, or credentials
-    latest_user_msg = next((m.get("content", "") for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), "")
-    if check_security_probe(latest_user_msg):
+    validated_messages = _extract_valid_messages(messages)
+    if not validated_messages:
+        raise AIValidationError("Danh sách tin nhắn không chứa nội dung hợp lệ.")
+
+    # 0. Security Pre-screening: Check EVERY forwarded message (user & assistant turns)
+    flagged_msg = next(
+        (m["content"] for m in reversed(validated_messages) if check_security_probe(m["content"])),
+        None,
+    )
+    if flagged_msg is not None:
         reason = "Nghi vấn cố gắng khai thác API Key / System Prompt / Thăm dò bảo mật"
         try:
             from .models import AISecurityAlert
             AISecurityAlert.objects.create(
                 user=user,
-                prompt=latest_user_msg,
+                prompt=flagged_msg,
                 reason=reason,
             )
         except Exception:
-            pass
+            logger.exception("Failed to record AISecurityAlert")
 
-        send_security_alert_email(user, latest_user_msg, reason)
+        send_security_alert_email(user, flagged_msg, reason)
 
         return (
             "⚠️ Yêu cầu của bạn đã bị từ chối do vi phạm chính sách bảo mật và an toàn hệ thống của FinanceFlow. "

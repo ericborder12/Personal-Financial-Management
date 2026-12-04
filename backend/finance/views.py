@@ -1,4 +1,9 @@
+import calendar
+from datetime import date
+
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
 from django.db.models import Case, IntegerField, Q, Sum, Value, When
 from django.shortcuts import get_object_or_404
@@ -8,8 +13,10 @@ from rest_framework import filters, generics, pagination, serializers, status, v
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from accounts.authentication import SessionAuthentication401
 from .models import (
     Account,
     Budget,
@@ -27,8 +34,10 @@ from .serializers import (
     ChatMessageSerializer,
     FeedbackSerializer,
     ImportSerializer,
+    MAX_AMOUNT,
     ProfileSerializer,
     SavingsDepositSerializer,
+    StrictIntegerField,
     TransactionSerializer,
 )
 
@@ -98,15 +107,37 @@ class StableOrderingFilter(filters.OrderingFilter):
         return ["-date", "-created_at", "-id"]
 
 
+def _parse_year_month(request):
+    now = timezone.now()
+    raw_year = request.query_params.get("year")
+    raw_month = request.query_params.get("month")
+    if raw_year is None and raw_month is None:
+        return now.year, now.month, None
+
+    try:
+        year = int(raw_year) if raw_year is not None else now.year
+        month = int(raw_month) if raw_month is not None else now.month
+    except (ValueError, TypeError):
+        return None, None, Response(
+            {"detail": "Năm hoặc tháng không hợp lệ."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if not (1900 <= year <= 9999) or not (1 <= month <= 12):
+        return None, None, Response(
+            {"detail": "Năm phải từ 1900-9999 và tháng phải từ 1-12."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return year, month, None
+
+
 class HealthView(APIView):
     permission_classes = [AllowAny]
-    authentication_classes = []
+    authentication_classes = [SessionAuthentication401]
 
     def get(self, request):
         db_status = "ok"
         error_msg = None
-        db_engine = connection.settings_dict.get("ENGINE")
-        db_host = connection.settings_dict.get("HOST")
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT 1")
@@ -115,15 +146,28 @@ class HealthView(APIView):
             error_msg = f"{type(e).__name__}: {str(e)}"
 
         data = {"status": db_status}
-        if db_status != "ok" or request.query_params.get("diag") == "1":
+        is_privileged = bool(
+            request.user
+            and request.user.is_authenticated
+            and (request.user.is_staff or request.user.is_superuser)
+        )
+        if (settings.DEBUG or is_privileged) and (
+            db_status != "ok" or request.query_params.get("diag") == "1"
+        ):
             import os
+
             data["diag"] = {
-                "engine": db_engine,
-                "host": db_host,
+                "engine": connection.settings_dict.get("ENGINE"),
+                "host": connection.settings_dict.get("HOST"),
                 "has_database_url": bool(os.getenv("DATABASE_URL")),
                 "error": error_msg,
             }
-        return Response(data)
+        http_status = (
+            status.HTTP_200_OK
+            if db_status == "ok"
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        return Response(data, status=http_status)
 
 
 class TransactionListCreateView(generics.ListCreateAPIView):
@@ -257,15 +301,10 @@ class TransactionSummaryView(APIView):
 
 class BudgetView(APIView):
     def get(self, request):
-        now = timezone.now()
-        try:
-            year = int(request.query_params.get("year", now.year))
-            month = int(request.query_params.get("month", now.month))
-        except (ValueError, TypeError):
-            year, month = now.year, now.month
+        year, month, err_resp = _parse_year_month(request)
+        if err_resp is not None:
+            return err_resp
 
-        import calendar
-        from datetime import date
         _, last_day = calendar.monthrange(year, month)
         start_date = date(year, month, 1)
         end_date = date(year, month, last_day)
@@ -319,19 +358,34 @@ class BudgetView(APIView):
         return Response(results)
 
     def post(self, request):
+        now = timezone.now()
         category_id = request.data.get("category")
-        limit = request.data.get("limit")
-        year = request.data.get("year", timezone.now().year)
-        month = request.data.get("month", timezone.now().month)
-
         if not category_id:
             return Response({"category": "Danh mục là bắt buộc."}, status=status.HTTP_400_BAD_REQUEST)
-        if limit is None or int(limit) < 0:
+
+        try:
+            limit = StrictIntegerField(min_value=0, max_value=MAX_AMOUNT).run_validation(
+                request.data.get("limit")
+            )
+        except (serializers.ValidationError, ValueError, TypeError):
             return Response({"limit": "Hạn mức không hợp lệ."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
+            year = StrictIntegerField(min_value=1900, max_value=9999).run_validation(
+                request.data.get("year", now.year)
+            )
+            month = StrictIntegerField(min_value=1, max_value=12).run_validation(
+                request.data.get("month", now.month)
+            )
+        except (serializers.ValidationError, ValueError, TypeError):
+            return Response(
+                {"detail": "Năm phải từ 1900-9999 và tháng phải từ 1-12."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
             category = Category.objects.get(id=category_id, user=request.user)
-        except (Category.DoesNotExist, ValueError):
+        except (Category.DoesNotExist, DjangoValidationError, ValueError, TypeError):
             return Response({"category": "Danh mục không tồn tại."}, status=status.HTTP_400_BAD_REQUEST)
 
         budget, created = Budget.objects.update_or_create(
@@ -353,15 +407,10 @@ class BudgetDetailView(generics.DestroyAPIView):
 
 class DashboardView(APIView):
     def get(self, request):
-        now = timezone.now()
-        try:
-            year = int(request.query_params.get("year", now.year))
-            month = int(request.query_params.get("month", now.month))
-        except (ValueError, TypeError):
-            year, month = now.year, now.month
+        year, month, err_resp = _parse_year_month(request)
+        if err_resp is not None:
+            return err_resp
 
-        import calendar
-        from datetime import date
         _, last_day = calendar.monthrange(year, month)
         start_date = date(year, month, 1)
         end_date = date(year, month, last_day)
@@ -546,24 +595,26 @@ class ProfileView(APIView):
 
 class ImportView(APIView):
     def post(self, request):
-        profile = get_profile(request.user)
-        has_data = (
-            profile.imported_at is not None
-            or profile.initial_balance != 0
-            or Transaction.objects.filter(user=request.user).exists()
-            or Budget.objects.filter(user=request.user).exists()
-        )
-        if has_data:
-            return Response(
-                {"detail": "Tài khoản đã có dữ liệu, không thể nhập."},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        serializer = ImportSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
+        profile_stub = get_profile(request.user)
 
         with transaction.atomic():
+            profile = Profile.objects.select_for_update().get(pk=profile_stub.pk)
+            has_data = (
+                profile.imported_at is not None
+                or profile.initial_balance != 0
+                or Transaction.objects.filter(user=request.user).exists()
+                or Budget.objects.filter(user=request.user).exists()
+            )
+            if has_data:
+                return Response(
+                    {"detail": "Tài khoản đã có dữ liệu, không thể nhập."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            serializer = ImportSerializer(data=request.data, context={"request": request})
+            serializer.is_valid(raise_exception=True)
+            data = serializer.validated_data
+
             Transaction.objects.bulk_create(
                 [Transaction(user=request.user, **item) for item in data["transactions"]]
             )
@@ -620,16 +671,20 @@ class SavingsDepositViewSet(viewsets.ModelViewSet):
             source_acc = serializer.validated_data.get("source_account")
             savings_acc = None
             if source_acc:
-                savings_acc, _ = Account.objects.get_or_create(
-                    user=self.request.user,
-                    type="savings",
-                    defaults={
-                        "name": "Sổ tiết kiệm",
-                        "color": "#10B981",
-                        "icon": "vault",
-                        "initial_balance": 0,
-                    },
+                savings_acc = (
+                    Account.objects.filter(user=self.request.user, type="savings")
+                    .order_by("created_at")
+                    .first()
                 )
+                if savings_acc is None:
+                    savings_acc = Account.objects.create(
+                        user=self.request.user,
+                        type="savings",
+                        name="Sổ tiết kiệm",
+                        color="#10B981",
+                        icon="vault",
+                        initial_balance=0,
+                    )
 
             amount = serializer.validated_data.get("amount")
             bank_name = serializer.validated_data.get("bank_name")
@@ -655,13 +710,6 @@ class SavingsDepositViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def settle(self, request, pk=None):
-        deposit = self.get_object()
-        if deposit.is_settled:
-            return Response(
-                {"detail": "Sổ tiết kiệm này đã được tất toán."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         dest_acc_id = request.data.get("destination_account")
         if not dest_acc_id:
             return Response(
@@ -669,23 +717,54 @@ class SavingsDepositViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        dest_acc = Account.objects.filter(user=request.user, id=dest_acc_id).first()
+        try:
+            dest_acc = Account.objects.filter(user=request.user, id=dest_acc_id).first()
+        except (DjangoValidationError, ValueError, TypeError):
+            dest_acc = None
         if not dest_acc:
             return Response(
                 {"destination_account": "Tài khoản nhận tiền không tồn tại."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            actual_interest = int(request.data.get("actual_interest", deposit.estimated_interest))
-            if actual_interest < 0:
-                actual_interest = 0
-        except (ValueError, TypeError):
-            actual_interest = deposit.estimated_interest
-
         settle_date = timezone.now().date()
 
         with transaction.atomic():
+            deposit = get_object_or_404(
+                SavingsDeposit.objects.select_for_update(),
+                pk=pk,
+                user=request.user,
+            )
+            if deposit.is_settled:
+                return Response(
+                    {"detail": "Sổ tiết kiệm này đã được tất toán."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if deposit.savings_account and dest_acc.id == deposit.savings_account_id:
+                return Response(
+                    {"destination_account": "Tài khoản nhận tiền phải khác tài khoản tiết kiệm."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            raw_interest = request.data.get("actual_interest")
+            if raw_interest in (None, ""):
+                actual_interest = min(
+                    max(0, deposit.estimated_interest),
+                    MAX_AMOUNT - deposit.amount,
+                )
+            else:
+                try:
+                    actual_interest = StrictIntegerField(
+                        min_value=0,
+                        max_value=max(0, MAX_AMOUNT - deposit.amount),
+                    ).run_validation(raw_interest)
+                except (serializers.ValidationError, ValueError, TypeError):
+                    return Response(
+                        {"actual_interest": "Tiền lãi thực nhận không hợp lệ."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
             if deposit.savings_account:
                 Transaction.objects.create(
                     user=request.user,
@@ -698,12 +777,19 @@ class SavingsDepositViewSet(viewsets.ModelViewSet):
                 )
 
             if actual_interest > 0:
-                cat_interest, _ = Category.objects.get_or_create(
+                cat_interest = Category.objects.filter(
                     user=request.user,
                     name="Lãi tiết kiệm",
                     type="income",
-                    defaults={"color": "#10B981", "icon": "tag"},
-                )
+                ).first()
+                if cat_interest is None:
+                    cat_interest = Category.objects.create(
+                        user=request.user,
+                        name="Lãi tiết kiệm",
+                        type="income",
+                        color="#10B981",
+                        icon="tag",
+                    )
                 Transaction.objects.create(
                     user=request.user,
                     type="income",
@@ -786,6 +872,11 @@ class ChatMessageListCreateView(APIView):
       - POST: Send a message to user (requires `receiver_id`).
     """
 
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "support"
+    MAX_CONTENT_LENGTH = 4000
+    MAX_FETCH_MESSAGES = 200
+
     def get(self, request):
         User = get_user_model()
         is_admin = request.user.is_staff or request.user.is_superuser
@@ -795,22 +886,32 @@ class ChatMessageListCreateView(APIView):
             if user_id:
                 try:
                     target_user = User.objects.get(id=user_id)
-                except (User.DoesNotExist, ValueError):
+                except (User.DoesNotExist, DjangoValidationError, ValueError, TypeError):
                     return Response(
                         {"detail": "User không tồn tại."},
                         status=status.HTTP_404_NOT_FOUND,
                     )
 
-                messages = (
+                messages = list(
                     ChatMessage.objects.filter(
                         Q(sender=target_user) | Q(receiver=target_user)
                     )
                     .select_related("sender", "receiver")
-                    .order_by("created_at")
+                    .order_by("-created_at")[: self.MAX_FETCH_MESSAGES]
                 )
+                messages.reverse()
 
                 # Mark incoming unread messages from this user as read
-                ChatMessage.objects.filter(sender=target_user, is_read=False).update(is_read=True)
+                unread_message_ids = [
+                    message.id
+                    for message in messages
+                    if message.sender_id == target_user.id and not message.is_read
+                ]
+                if unread_message_ids:
+                    ChatMessage.objects.filter(
+                        id__in=unread_message_ids,
+                        is_read=False,
+                    ).update(is_read=True)
 
                 serializer = ChatMessageSerializer(messages, many=True)
                 return Response(serializer.data)
@@ -854,16 +955,26 @@ class ChatMessageListCreateView(APIView):
 
         else:
             # Regular user view
-            messages = (
+            messages = list(
                 ChatMessage.objects.filter(
                     Q(sender=request.user) | Q(receiver=request.user)
                 )
                 .select_related("sender", "receiver")
-                .order_by("created_at")
+                .order_by("-created_at")[: self.MAX_FETCH_MESSAGES]
             )
+            messages.reverse()
 
             # Mark messages received by this user as read
-            ChatMessage.objects.filter(receiver=request.user, is_read=False).update(is_read=True)
+            unread_message_ids = [
+                message.id
+                for message in messages
+                if message.receiver_id == request.user.id and not message.is_read
+            ]
+            if unread_message_ids:
+                ChatMessage.objects.filter(
+                    id__in=unread_message_ids,
+                    is_read=False,
+                ).update(is_read=True)
 
             serializer = ChatMessageSerializer(messages, many=True)
             return Response(serializer.data)
@@ -871,11 +982,22 @@ class ChatMessageListCreateView(APIView):
     def post(self, request):
         User = get_user_model()
         is_admin = request.user.is_staff or request.user.is_superuser
-        content = request.data.get("content", "").strip()
+        raw_content = request.data.get("content", "")
+        if not isinstance(raw_content, str):
+            return Response(
+                {"content": ["Nội dung tin nhắn phải là chuỗi ký tự."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        content = raw_content.strip()
 
         if not content:
             return Response(
                 {"content": ["Nội dung tin nhắn không được để trống."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(content) > self.MAX_CONTENT_LENGTH:
+            return Response(
+                {"content": [f"Nội dung tin nhắn tối đa {self.MAX_CONTENT_LENGTH} ký tự."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -889,7 +1011,7 @@ class ChatMessageListCreateView(APIView):
                 )
             try:
                 receiver = User.objects.get(id=receiver_id)
-            except (User.DoesNotExist, ValueError):
+            except (User.DoesNotExist, DjangoValidationError, ValueError, TypeError):
                 return Response(
                     {"detail": "Người nhận không tồn tại."},
                     status=status.HTTP_404_NOT_FOUND,

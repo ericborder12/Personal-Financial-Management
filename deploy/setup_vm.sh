@@ -8,6 +8,10 @@ set -euo pipefail
 # ==============================================================================
 
 DOMAIN="${1:-financialflow.duckdns.org}"
+if [[ ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "[!] Domain không hợp lệ: $DOMAIN"
+  exit 1
+fi
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_USER="${SUDO_USER:-$USER}"
 
@@ -20,10 +24,12 @@ echo ""
 if [ ! -f "$APP_DIR/.env" ]; then
   echo "[!] Không tìm thấy file $APP_DIR/.env."
   cp "$APP_DIR/deploy/env.vm.example" "$APP_DIR/.env"
+  chmod 600 "$APP_DIR/.env"
   echo "[!] Đã tạo mẫu $APP_DIR/.env từ deploy/env.vm.example."
   echo "    Hãy mở file .env điền đủ SECRET_KEY, DATABASE_URL, GEMINI_API_KEY, EMAIL..., rồi chạy lại script này!"
   exit 1
 fi
+chmod 600 "$APP_DIR/.env"
 
 echo "--- 1. Cập nhật hệ thống & cài đặt gói cần thiết ---"
 sudo apt-get update -y
@@ -53,15 +59,23 @@ venv/bin/python manage.py collectstatic --noinput
 
 echo "--- 4. Build Frontend React/Vite ---"
 cd "$APP_DIR/frontend"
-# Load VITE_* variables from root .env if present
-set -a
-# shellcheck source=/dev/null
-source "$APP_DIR/.env"
-set +a
 npm ci
-npm run build
+# Pass only VITE_* build-time variables (never expose backend secrets like SECRET_KEY/DATABASE_URL to npm hooks)
+(
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^VITE_[A-Za-z0-9_]+= ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    val="${val%\"}"
+    val="${val#\"}"
+    val="${val%\'}"
+    val="${val#\'}"
+    export "$key=$val"
+  done < "$APP_DIR/.env"
+  npm run build
+)
 
-# Ensure www-data (Nginx) can traverse APP_DIR to serve static files
+# Ensure www-data (Nginx) can traverse APP_DIR to serve static files without exposing .env
 chmod o+x "$(dirname "$APP_DIR")" "$APP_DIR" || true
 
 echo "--- 5. Cấu hình Systemd service (Gunicorn) ---"

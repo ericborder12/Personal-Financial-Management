@@ -1,15 +1,40 @@
 import pytest
 from django.conf import settings
+from django.contrib.admin.sites import AdminSite
+from django.contrib.auth.tokens import default_token_generator
 from django.core import mail
+from django.test import RequestFactory
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
 from rest_framework.test import APIClient
 
+from accounts.admin import UserAdmin
 from accounts.models import User
+from accounts.views import verify_google_id_token, verify_token_generator
 
 
 def register(client, email="a@example.com", password="strongpass123"):
     return client.post(
         "/api/auth/register/", {"email": email, "password": password}, format="json"
     )
+
+
+@pytest.mark.django_db
+def test_admin_deactivating_user_marks_it_admin_locked():
+    user = User.objects.create_user(email="admin-lock@example.com", password="pwd")
+    user.is_active = False
+    model_admin = UserAdmin(User, AdminSite())
+
+    model_admin.save_model(
+        RequestFactory().post("/admin/accounts/user/"),
+        user,
+        form=None,
+        change=True,
+    )
+
+    user.refresh_from_db()
+    assert user.is_active is False
+    assert user.is_admin_locked is True
 
 
 @pytest.mark.django_db
@@ -45,20 +70,26 @@ def test_register_rejects_duplicate_email(api_client):
 
 
 @pytest.mark.django_db
-def test_register_allows_reregistration_if_unconfirmed(api_client):
-    # First registration
-    res1 = register(api_client, email="pending@example.com", password="strongpass123")
-    assert res1.status_code == 202
+def test_reregister_does_not_overwrite_password_for_unconfirmed_user(api_client):
+    first_response = register(
+        api_client, email="pending@example.com", password="strongpass123"
+    )
+    assert first_response.status_code == 202
     user = User.objects.get(email="pending@example.com")
     assert not user.is_active
     assert user.check_password("strongpass123")
 
-    # Second registration before or after 3-day expiration
-    res2 = register(api_client, email="pending@example.com", password="newstrongpass456")
-    assert res2.status_code == 202
+    second_response = register(
+        api_client, email="pending@example.com", password="newstrongpass456"
+    )
+
+    assert second_response.status_code == 400
+    assert "Email này đã được sử dụng." in second_response.json()["email"][0]
     user.refresh_from_db()
     assert not user.is_active
-    assert user.check_password("newstrongpass456")
+    assert user.check_password("strongpass123")
+    assert not user.check_password("newstrongpass456")
+    assert len(mail.outbox) == 1
 
 
 @pytest.mark.django_db
@@ -120,6 +151,29 @@ def test_login_session_expiry_with_remember_me(api_client):
     assert api_client.session.get_expire_at_browser_close() is False
     assert api_client.session.get_expiry_age() == settings.SESSION_COOKIE_AGE
 
+
+
+@pytest.mark.django_db
+def test_admin_locked_user_cannot_be_reactivated_by_email_verification(api_client):
+    user = User.objects.create_user(
+        email="locked-verify@example.com",
+        password="strongpass123",
+        is_active=False,
+        is_admin_locked=True,
+    )
+    token_data = {
+        "uid": urlsafe_base64_encode(force_bytes(user.pk)),
+        "token": verify_token_generator.make_token(user),
+    }
+
+    response = api_client.post(
+        "/api/auth/verify-email/", token_data, format="json"
+    )
+
+    assert response.status_code == 400
+    user.refresh_from_db()
+    assert user.is_active is False
+    assert user.is_admin_locked is True
 
 
 @pytest.mark.django_db
@@ -218,6 +272,25 @@ def test_password_reset_email_content(api_client):
     assert email.to == [user.email]
     assert "reset=1" in email.body
     assert f"{settings.FRONTEND_URL}/?reset=1" in email.body
+
+
+@pytest.mark.django_db
+def test_admin_locked_user_does_not_receive_verification_resend(api_client):
+    User.objects.create_user(
+        email="locked-resend@example.com",
+        password="strongpass123",
+        is_active=False,
+        is_admin_locked=True,
+    )
+
+    response = api_client.post(
+        "/api/auth/verification-email/",
+        {"email": "locked-resend@example.com"},
+        format="json",
+    )
+
+    assert response.status_code == 200
+    assert len(mail.outbox) == 0
 
 
 @pytest.mark.django_db
@@ -389,8 +462,38 @@ def test_google_login_new_user_success(api_client, monkeypatch):
 
 
 @pytest.mark.django_db
+def test_google_login_does_not_unlock_admin_locked_user(api_client, monkeypatch):
+    user = User.objects.create_user(
+        email="locked@gmail.com",
+        password="admin-lock-password",
+        is_active=False,
+        is_admin_locked=True,
+    )
+    fake_google_data = {
+        "email": "locked@gmail.com",
+        "name": "Locked User",
+        "email_verified": True,
+    }
+    monkeypatch.setattr("accounts.views.verify_google_id_token", lambda token: fake_google_data)
+
+    response = api_client.post(
+        "/api/auth/google/", {"credential": "valid-token"}, format="json"
+    )
+
+    assert response.status_code == 403
+    user.refresh_from_db()
+    assert user.is_active is False
+    assert user.is_admin_locked is True
+    assert api_client.get("/api/auth/me/").status_code == 401
+
+
+@pytest.mark.django_db
 def test_google_login_existing_inactive_user(api_client, monkeypatch):
-    user = User.objects.create_user(email="existing@gmail.com", password="pwd", is_active=False)
+    user = User.objects.create_user(
+        email="existing@gmail.com",
+        password="attacker-known-password",
+        is_active=False,
+    )
     fake_google_data = {
         "email": "existing@gmail.com",
         "name": "Existing User",
@@ -407,4 +510,103 @@ def test_google_login_existing_inactive_user(api_client, monkeypatch):
     user.refresh_from_db()
     assert user.is_active is True
     assert api_client.session.get_expire_at_browser_close() is True
+
+    api_client.post("/api/auth/logout/")
+    password_login = api_client.post(
+        "/api/auth/login/",
+        {"email": "existing@gmail.com", "password": "attacker-known-password"},
+        format="json",
+    )
+    assert password_login.status_code == 400
+
+
+@pytest.mark.django_db
+def test_verify_token_rejected_on_password_reset_and_vice_versa(api_client):
+    from urllib.parse import parse_qs, urlparse
+
+    register(api_client, email="purpose@example.com", password="strongpass123")
+    verify_email = mail.outbox[0].body
+    url_line = next(line for line in verify_email.splitlines() if "uid=" in line)
+    qs = parse_qs(urlparse(url_line).query)
+    verify_uid, verify_token = qs["uid"][0], qs["token"][0]
+
+    # Verification token cannot reset password BEFORE verification
+    assert (
+        api_client.post(
+            "/api/auth/password-reset/confirm/",
+            {"uid": verify_uid, "token": verify_token, "password": "newstrongpassword456"},
+            format="json",
+        ).status_code
+        == 400
+    )
+
+    # Verification token still cannot reset password even after verification activates user
+    assert (
+        api_client.post(
+            "/api/auth/verify-email/",
+            {"uid": verify_uid, "token": verify_token},
+            format="json",
+        ).status_code
+        == 200
+    )
+    reset_attempt = api_client.post(
+        "/api/auth/password-reset/confirm/",
+        {"uid": verify_uid, "token": verify_token, "password": "newstrongpassword456"},
+        format="json",
+    )
+    assert reset_attempt.status_code == 400
+
+    # Reset token cannot verify an unverified user
+    unverified = User.objects.create_user(
+        email="unverified@example.com", password="strongpass123", is_active=False
+    )
+    from accounts.views import reset_token_generator
+
+    reset_uid = urlsafe_base64_encode(force_bytes(unverified.pk))
+    reset_tok = reset_token_generator.make_token(unverified)
+    assert (
+        api_client.post(
+            "/api/auth/verify-email/",
+            {"uid": reset_uid, "token": reset_tok},
+            format="json",
+        ).status_code
+        == 400
+    )
+
+
+def test_verify_google_id_token_requires_configured_matching_client_id(monkeypatch, settings):
+    import io
+    import json
+
+    class FakeResp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    token_claims = {
+        "iss": "https://accounts.google.com",
+        "aud": "client-123.apps.googleusercontent.com",
+        "email": "google@example.com",
+        "email_verified": True,
+    }
+    monkeypatch.setattr(
+        "accounts.views.urllib.request.urlopen",
+        lambda req, timeout=10: FakeResp(json.dumps(token_claims).encode("utf-8")),
+    )
+
+    # Empty GOOGLE_CLIENT_ID must fail closed
+    settings.GOOGLE_CLIENT_ID = ""
+    assert verify_google_id_token("dummy") is None
+
+    # Mismatched audience must fail closed
+    settings.GOOGLE_CLIENT_ID = "expected-client.apps.googleusercontent.com"
+    assert verify_google_id_token("dummy") is None
+
+    # Matching audience succeeds
+    settings.GOOGLE_CLIENT_ID = "client-123.apps.googleusercontent.com"
+    assert verify_google_id_token("dummy")["email"] == "google@example.com"
 

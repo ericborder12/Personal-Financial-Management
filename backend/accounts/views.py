@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 from django.conf import settings
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.password_validation import validate_password
-from django.contrib.auth.tokens import default_token_generator
+from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils.encoding import force_bytes, force_str
@@ -17,6 +17,7 @@ from rest_framework.exceptions import APIException
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .authentication import CsrfEnforcingSessionAuthentication
@@ -32,6 +33,26 @@ from .serializers import (
 )
 
 
+class PurposeTokenGenerator(PasswordResetTokenGenerator):
+    """Token generator bound to an explicit token purpose."""
+
+    def __init__(self, purpose):
+        super().__init__()
+        self.purpose = purpose
+
+    def _make_hash_value(self, user, timestamp):
+        base = super()._make_hash_value(user, timestamp)
+        return f"{base}:{self.purpose}"
+
+
+verify_token_generator = PurposeTokenGenerator("verify")
+reset_token_generator = PurposeTokenGenerator("reset")
+
+
+def _token_generator_for(purpose):
+    return verify_token_generator if purpose == "verify" else reset_token_generator
+
+
 class EmailDeliveryError(APIException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     default_detail = "Không gửi được email. Vui lòng thử lại sau."
@@ -40,7 +61,7 @@ class EmailDeliveryError(APIException):
 
 def send_account_email(user, purpose):
     uid = urlsafe_base64_encode(force_bytes(user.pk))
-    token = default_token_generator.make_token(user)
+    token = _token_generator_for(purpose).make_token(user)
     params = urlencode({"uid": uid, "token": token})
     route = "verify" if purpose == "verify" else "reset"
     link = f"{settings.FRONTEND_URL}/?{route}=1&{params}"
@@ -93,7 +114,7 @@ def send_account_email(user, purpose):
         raise EmailDeliveryError()
 
 
-def token_user(data, *, active):
+def token_user(data, *, active, purpose):
     serializer = EmailTokenSerializer(data=data)
     serializer.is_valid(raise_exception=True)
     try:
@@ -104,7 +125,7 @@ def token_user(data, *, active):
         user = users.get()
     except (ValueError, TypeError, OverflowError, User.DoesNotExist):
         return None, serializer.validated_data
-    if not default_token_generator.check_token(user, serializer.validated_data["token"]):
+    if not _token_generator_for(purpose).check_token(user, serializer.validated_data["token"]):
         return None, serializer.validated_data
     return user, serializer.validated_data
 
@@ -112,6 +133,8 @@ def token_user(data, *, active):
 class RegisterView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
@@ -128,13 +151,17 @@ class RegisterView(APIView):
 class LoginView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         email = request.data.get("email", "")
         password = request.data.get("password", "")
         user = authenticate(request, username=email, password=password)
         if user is None:
-            inactive_user = User.objects.filter(email__iexact=email, is_active=False).first()
+            inactive_user = User.objects.filter(
+                email__iexact=email, is_active=False, is_admin_locked=False
+            ).first()
             if inactive_user and inactive_user.check_password(password):
                 return Response(
                     {"detail": "Vui lòng xác thực email trước khi đăng nhập."},
@@ -171,7 +198,7 @@ def verify_google_id_token(id_token):
         return None
 
     expected_client_id = getattr(settings, "GOOGLE_CLIENT_ID", "").strip()
-    if expected_client_id and data.get("aud") != expected_client_id:
+    if not expected_client_id or data.get("aud") != expected_client_id:
         return None
 
     email = data.get("email")
@@ -188,6 +215,8 @@ def verify_google_id_token(id_token):
 class GoogleLoginView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         credential = request.data.get("credential", "")
@@ -216,9 +245,15 @@ class GoogleLoginView(APIView):
                     is_active=True,
                 )
             else:
+                if user.is_admin_locked:
+                    return Response(
+                        {"detail": "Không thể đăng nhập vào tài khoản này."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
                 if not user.is_active:
+                    user.set_unusable_password()
                     user.is_active = True
-                    user.save(update_fields=["is_active"])
+                    user.save(update_fields=["password", "is_active"])
                 if not user.display_name and name:
                     user.display_name = name
                     user.save(update_fields=["display_name"])
@@ -239,8 +274,8 @@ class VerifyEmailView(APIView):
     authentication_classes = [CsrfEnforcingSessionAuthentication]
 
     def post(self, request):
-        user, _ = token_user(request.data, active=None)
-        if user is None:
+        user, _ = token_user(request.data, active=None, purpose="verify")
+        if user is None or user.is_admin_locked:
             return Response(
                 {"detail": "Liên kết xác thực không hợp lệ hoặc đã hết hạn."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -253,12 +288,16 @@ class VerifyEmailView(APIView):
 class VerificationEmailRequestView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = EmailAddressSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = User.objects.filter(
-            email__iexact=serializer.validated_data["email"], is_active=False
+            email__iexact=serializer.validated_data["email"],
+            is_active=False,
+            is_admin_locked=False,
         ).first()
         if user:
             send_account_email(user, "verify")
@@ -270,6 +309,8 @@ class VerificationEmailRequestView(APIView):
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = EmailAddressSerializer(data=request.data)
@@ -287,9 +328,11 @@ class PasswordResetRequestView(APIView):
 class PasswordResetConfirmView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = [CsrfEnforcingSessionAuthentication]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
-        user, token_data = token_user(request.data, active=True)
+        user, token_data = token_user(request.data, active=True, purpose="reset")
         if user is None:
             return Response(
                 {"detail": "Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn."},

@@ -3,39 +3,59 @@ Django settings for the finance app backend.
 """
 
 import os
+import sys
 from pathlib import Path
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR.parent / ".env")
 
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-key")
 DEBUG = os.getenv("DEBUG", "False").lower() == "true"
+_IS_TEST_PROCESS = "pytest" in sys.modules or (len(sys.argv) > 1 and sys.argv[1] == "test")
+
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    if DEBUG or _IS_TEST_PROCESS:
+        SECRET_KEY = "dev-insecure-key"
+    else:
+        raise ImproperlyConfigured("SECRET_KEY environment variable must be set when DEBUG is False.")
+
 ALLOWED_HOSTS = [
-    h
+    h.strip()
     for h in os.getenv(
         "ALLOWED_HOSTS",
         "localhost,127.0.0.1",
     ).split(",")
-    if h
+    if h.strip()
 ]
-for _h in [".vercel.app", ".trycloudflare.com", ".pages.dev"]:
-    if _h not in ALLOWED_HOSTS:
-        ALLOWED_HOSTS.append(_h)
+_VERCEL_URL = os.getenv("VERCEL_URL", "").strip()
+if _VERCEL_URL and _VERCEL_URL not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_VERCEL_URL)
 
 CSRF_TRUSTED_ORIGINS = [
-    o
+    o.strip()
     for o in os.getenv(
         "CSRF_TRUSTED_ORIGINS",
         "http://localhost:5173,https://personal-financial-management-three.vercel.app",
     ).split(",")
-    if o
+    if o.strip()
 ]
-for _o in ["https://*.vercel.app", "https://*.trycloudflare.com", "https://*.pages.dev"]:
-    if _o not in CSRF_TRUSTED_ORIGINS:
-        CSRF_TRUSTED_ORIGINS.append(_o)
+if _VERCEL_URL:
+    _vercel_origin = f"https://{_VERCEL_URL}"
+    if _vercel_origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_vercel_origin)
+
+_ALLOW_PREVIEW_HOSTS = os.getenv("ALLOW_PREVIEW_HOSTS", "False").lower() == "true"
+if _ALLOW_PREVIEW_HOSTS:
+    for _h in [".vercel.app", ".trycloudflare.com", ".pages.dev"]:
+        if _h not in ALLOWED_HOSTS:
+            ALLOWED_HOSTS.append(_h)
+    for _o in ["https://*.vercel.app", "https://*.trycloudflare.com", "https://*.pages.dev"]:
+        if _o not in CSRF_TRUSTED_ORIGINS:
+            CSRF_TRUSTED_ORIGINS.append(_o)
 
 DATABASES = {
     "default": dj_database_url.parse(
@@ -102,6 +122,11 @@ AUTH_PASSWORD_VALIDATORS = [
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["accounts.authentication.SessionAuthentication401"],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    "DEFAULT_THROTTLE_RATES": {
+        "ai_qa": os.getenv("THROTTLE_RATE_AI_QA", "20/minute"),
+        "auth": os.getenv("THROTTLE_RATE_AUTH", "100/minute"),
+        "support": os.getenv("THROTTLE_RATE_SUPPORT", "60/minute"),
+    },
 }
 
 FRONTEND_URL = (
@@ -119,22 +144,30 @@ DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER or "no
 EMAIL_BACKEND = os.getenv(
     "EMAIL_BACKEND",
     "django.core.mail.backends.smtp.EmailBackend"
-    if (EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)
+    if (not DEBUG or (EMAIL_HOST_USER and EMAIL_HOST_PASSWORD))
     else "django.core.mail.backends.console.EmailBackend",
 )
 CORS_ALLOWED_ORIGINS = [
-    o
+    o.strip()
     for o in os.getenv(
         "CORS_ALLOWED_ORIGINS",
         "http://localhost:5173,https://personal-financial-management-three.vercel.app",
     ).split(",")
-    if o
+    if o.strip()
 ]
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https:\/\/.*\.pages\.dev$",
-    r"^https:\/\/.*\.trycloudflare\.com$",
-    r"^https:\/\/.*\.vercel\.app$",
-]
+if _VERCEL_URL:
+    _vercel_cors_origin = f"https://{_VERCEL_URL}"
+    if _vercel_cors_origin not in CORS_ALLOWED_ORIGINS:
+        CORS_ALLOWED_ORIGINS.append(_vercel_cors_origin)
+CORS_ALLOWED_ORIGIN_REGEXES = (
+    [
+        r"^https:\/\/.*\.pages\.dev$",
+        r"^https:\/\/.*\.trycloudflare\.com$",
+        r"^https:\/\/.*\.vercel\.app$",
+    ]
+    if _ALLOW_PREVIEW_HOSTS
+    else []
+)
 CORS_ALLOW_CREDENTIALS = True
 CORS_EXPOSE_HEADERS = ["Content-Type", "X-CSRFToken"]
 
