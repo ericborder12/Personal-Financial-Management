@@ -73,8 +73,9 @@ Biến môi trường truyền trực tiếp trên dòng lệnh sẽ ghi đè gi
 | `SECRET_KEY` | Khóa bí mật Django |
 | `DATABASE_URL` | `postgres://user:pass@host:5432/db` |
 | `ALLOWED_HOSTS` | Danh sách host, phân tách bằng dấu phẩy |
-| `CSRF_TRUSTED_ORIGINS` | Origin được tin cậy, ví dụ `https://app.vercel.app` |
-| `CORS_ALLOWED_ORIGINS` | Chỉ cần khi frontend chạy khác origin |
+| `CSRF_TRUSTED_ORIGINS` | Danh sách origin CSRF được tin cậy, ví dụ `https://self-manage-financial.vercel.app` |
+| `CORS_ALLOWED_ORIGINS` | Danh sách origin CORS được phép; chỉ cần khi frontend chạy khác origin |
+| `SESSION_COOKIE_SAMESITE`, `CSRF_COOKIE_SAMESITE` | Chính sách SameSite cookie; mặc định `Lax` |
 | `FRONTEND_URL` | URL frontend để tạo liên kết xác thực/đặt lại mật khẩu |
 | `EMAIL_BACKEND` | Django email backend; mặc định tự chọn SMTP khi `EMAIL_HOST` có giá trị, console khi chưa cấu hình |
 | `EMAIL_HOST`, `EMAIL_PORT` | SMTP server, mặc định cổng `587` |
@@ -84,6 +85,12 @@ Biến môi trường truyền trực tiếp trên dòng lệnh sẽ ghi đè gi
 | `CLOUDFLARE_ACCOUNT_ID` | Account ID trên Cloudflare Dashboard (cho Trợ lý AI Q&A) |
 | `CLOUDFLARE_API_TOKEN` | API Token quyền Workers AI (cho Trợ lý AI Q&A) |
 | `CLOUDFLARE_AI_MODEL` | Tên model AI, mặc định `@cf/meta/llama-3.1-8b-instruct` |
+
+Chỉ khai báo origin cụ thể mà bạn kiểm soát trong `CSRF_TRUSTED_ORIGINS` và
+`CORS_ALLOWED_ORIGINS`; không dùng wildcard cho các domain preview dùng chung
+như `*.vercel.app`, `*.pages.dev` hoặc `*.trycloudflare.com`. Production hiện
+được route cùng hostname qua Vercel Services; các preview cần dữ liệu thật nên
+được cấu hình origin riêng và dùng credentials/dữ liệu cô lập.
 
 ### Trợ lý AI Q&A & Quản lý Sổ tiết kiệm
 

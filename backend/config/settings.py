@@ -33,10 +33,6 @@ CSRF_TRUSTED_ORIGINS = [
     ).split(",")
     if o
 ]
-for _o in ["https://*.vercel.app", "https://*.trycloudflare.com", "https://*.pages.dev"]:
-    if _o not in CSRF_TRUSTED_ORIGINS:
-        CSRF_TRUSTED_ORIGINS.append(_o)
-
 DATABASES = {
     "default": dj_database_url.parse(
         os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
@@ -130,11 +126,6 @@ CORS_ALLOWED_ORIGINS = [
     ).split(",")
     if o
 ]
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https:\/\/.*\.pages\.dev$",
-    r"^https:\/\/.*\.trycloudflare\.com$",
-    r"^https:\/\/.*\.vercel\.app$",
-]
 CORS_ALLOW_CREDENTIALS = True
 CORS_EXPOSE_HEADERS = ["Content-Type", "X-CSRFToken"]
 
@@ -148,8 +139,8 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "None")
-CSRF_COOKIE_SAMESITE = os.getenv("CSRF_COOKIE_SAMESITE", "None")
+SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+CSRF_COOKIE_SAMESITE = os.getenv("CSRF_COOKIE_SAMESITE", "Lax")
 SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "True").lower() == "true"
 CSRF_COOKIE_SECURE = os.getenv("CSRF_COOKIE_SECURE", "True").lower() == "true"
 SESSION_COOKIE_AGE = 1209600
@@ -157,4 +148,3 @@ SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 CSRF_COOKIE_HTTPONLY = False
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-
